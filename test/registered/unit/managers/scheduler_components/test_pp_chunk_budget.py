@@ -79,21 +79,18 @@ class TestPPChunkBudget(CustomTestCase):
         self.assertGreater(busy, single)
         self.assertLess(busy, model.ceiling)
 
-    def test_limit_competing_multi_chunk_continuations(self):
-        model = self.model
-        # A long request can pipeline its own chunks until a competitor arrives.
+    def test_queued_continuation_uses_history_across_load_levels(self):
+        predictor = Mock()
         owner = _owner(1024)
-        self.assertEqual(model.choose([], 0, 0, owner, None), 2048)
-        self.assertEqual(model.choose([], 0, 1, owner, None), 8192)
-        # If the original miss fits in one budget, keep the normal cost
-        # decision even with other requests waiting.
-        cached = _owner(24576, cached=24576)
-        self.assertEqual(model.choose([], 0, 1, cached, None), 2048)
-        self.assertEqual(model.choose([], 0, 2, cached, None), 2048)
-        self.assertEqual(
-            model.choose([], 0, 2, cached, None),
-            model.choose([], 0, 3, None, None),
-        )
+        predictor.predict.return_value = 6400
+        self.assertEqual(self.model.choose([], 0, 0, owner, predictor), 2048)
+        predictor.predict.assert_not_called()
+        for waiting in (1, 7, 12):
+            self.assertEqual(self.model.choose([], 0, waiting, owner, predictor), 6400)
+        for invalid in (None, 10, 16384):
+            predictor.predict.return_value = invalid
+            self.assertEqual(self.model.choose([], 0, 1, owner, predictor), 8192)
+        self.assertEqual(self.model.choose([], 0, 1, owner, None), 8192)
 
     def test_startup_prediction_and_alignment(self):
         model = PPChunkBudget(4, 4096, 512)
@@ -101,8 +98,8 @@ class TestPPChunkBudget(CustomTestCase):
         predictor.predict.return_value = 2500
         self.assertEqual(model.choose([], 0, 0, _owner(4096), predictor), 2048)
         predictor.predict.assert_called_once_with(4096)
-        self.assertEqual(model.choose([], 0, 0, _owner(30464), predictor), 4096)
-        self.assertEqual(model.choose([], 0, 3, _owner(4096), predictor), 4096)
+        self.assertEqual(model.choose([], 0, 0, _owner(30464), predictor), 2048)
+        self.assertEqual(model.choose([], 0, 3, _owner(4096), predictor), 2048)
 
     def test_startup_agreement(self):
         stage = SchedulerPPMixin()
@@ -196,23 +193,15 @@ class TestPPChunkBudget(CustomTestCase):
                     Scheduler._get_new_batch_prefill_raw(scheduler, None, MagicMock())
                 self.assertEqual(adder.call_args.args[6], expected)
 
-    def test_preserve_planner_reservation_and_skip(self):
+    def test_continuation_uses_same_budget_before_planning(self):
         scheduler = self._scheduler()
-        adder = scheduler.get_prefill_adder_class.return_value.return_value
-        adder.chunk_budget.return_value = 8192
-        adder.add_chunked_req.side_effect = StopIteration
+        adder = scheduler.get_prefill_adder_class.return_value
+        adder.side_effect = StopIteration
         with get_context().override_server_args():
-            for planned, owner, total in (
-                (7168, 2048, 3072),
-                (1024, 1024, 8192),
-                (0, 0, 8192),
-            ):
-                adder.rem_chunk_tokens = 8192
-                scheduler.schedule_planner.next_chunk_tokens.return_value = planned
-                with self.assertRaises(StopIteration):
-                    Scheduler._get_new_batch_prefill_raw(scheduler, None, MagicMock())
-                self.assertEqual(adder.add_chunked_req.call_args.args[1], owner)
-                self.assertEqual(adder.rem_chunk_tokens, total)
+            with self.assertRaises(StopIteration):
+                Scheduler._get_new_batch_prefill_raw(scheduler, None, MagicMock())
+        self.assertEqual(adder.call_args.args[6], 2048)
+        scheduler.dynamic_chunk_sizer.predict.assert_not_called()
 
 
 if __name__ == "__main__":

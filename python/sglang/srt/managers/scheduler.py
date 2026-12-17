@@ -5428,12 +5428,8 @@ class Scheduler(
 
         # Determine chunked_prefill_size for this batch
         chunked_prefill_size = self.chunked_prefill_size
-        pp_limit = self._pp_chunk_limit
-        if pp_limit is not None:
-            # Let the planner reserve space for other requests at the full
-            # budget before capping a continuation.
-            if self.chunked_req is None:
-                chunked_prefill_size = pp_limit
+        if self._pp_chunk_limit is not None:
+            chunked_prefill_size = self._pp_chunk_limit
         elif self.chunked_req is not None and self.dynamic_chunk_sizer is not None:
             history_len = self.chunked_req.prefix_len
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
@@ -5483,11 +5479,6 @@ class Scheduler(
                     self.page_size,
                     processed_tokens=self.processed_tokens_counter,
                 )
-                if pp_limit is not None and chunk_tokens > pp_limit:
-                    # Remove only the excess continuation tokens. Preserve
-                    # both the planner's reservation and a zero-token skip.
-                    adder.rem_chunk_tokens -= chunk_tokens - pp_limit
-                    chunk_tokens = pp_limit
             if (
                 adder.add_chunked_req(
                     resumed_req, chunk_tokens, self.truncation_align_size

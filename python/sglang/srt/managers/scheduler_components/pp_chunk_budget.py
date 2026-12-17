@@ -88,9 +88,19 @@ class PPChunkBudget:
     ) -> int:
         """Trade pipeline fill time against repeated launches for ready work."""
         ready = waiting + int(owner is not None)
-        if self.retry_full or not ready or ready >= self.stages:
+        if self.retry_full or not ready:
             return self.ceiling
-        if self.fixed_tokens is None and (owner is None or predictor is None):
+        # Once a continuation competes with new work, leave the batch
+        # budget to the history-based sizer and the split to the planner.
+        # Make the prediction once on PP0 so every stage uses the same cap.
+        if owner is not None and (waiting or self.fixed_tokens is None):
+            if predictor is not None:
+                predicted = predictor.predict(owner.prefix_len)
+                aligned = (predicted or 0) // self.alignment * self.alignment
+                if 0 < aligned < self.ceiling:
+                    return aligned
+            return self.ceiling
+        if self.fixed_tokens is None or ready >= self.stages:
             return self.ceiling
         # The slot being replaced still contains its previous microbatch.
         busy = [
@@ -98,7 +108,7 @@ class PPChunkBudget:
             for i, batch in enumerate(batches)
             if i != slot and batch is not None
         ]
-        fixed = self.fixed_tokens or 0
+        fixed = self.fixed_tokens
         occupied = (len(busy) * fixed + sum(busy)) / (fixed + self.ceiling)
         if ready + occupied >= self.stages:
             return self.ceiling
@@ -118,15 +128,6 @@ class PPChunkBudget:
             ):
                 return self.ceiling
             horizon = max(horizon, total - owner.cached_tokens)
-            # Use startup profiling only until two distinct costs are known.
-            if not fixed and predictor is not None:
-                predicted = predictor.predict(history)
-                if predicted and predicted < total - history:
-                    aligned = predicted // self.alignment * self.alignment
-                    if 0 < aligned < self.ceiling:
-                        return aligned
-        if not fixed:
-            return self.ceiling
 
         # Candidate-dependent cost in token units. A smaller first wave fills
         # idle stages sooner but pays the fixed cost for every extra launch.
@@ -138,15 +139,6 @@ class PPChunkBudget:
         pressure = ready + occupied
         for chunk in self._candidates:
             launches = math.ceil(horizon / chunk)
-            # When a multi-chunk prompt is competing with queued requests,
-            # avoid creating more waves than the free stages can absorb.
-            # Leave single-budget misses and an uncontested pipeline alone.
-            if (
-                horizon > self.ceiling
-                and waiting
-                and launches * ready + occupied > self.stages
-            ):
-                break
             cost = slack * chunk + pressure * launches * fixed
             if cost < best:
                 best, result = cost, chunk
