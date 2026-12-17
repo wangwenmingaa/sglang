@@ -133,8 +133,21 @@ class PPChunkBudget:
         slack = self.stages - 1 - occupied
         best = math.inf
         result = self.ceiling
+        # A new wave competes with both ready work and the stage time
+        # already committed to batches in flight.
+        pressure = ready + occupied
         for chunk in self._candidates:
-            cost = slack * chunk + ready * math.ceil(horizon / chunk) * fixed
+            launches = math.ceil(horizon / chunk)
+            # When a multi-chunk prompt is competing with queued requests,
+            # avoid creating more waves than the free stages can absorb.
+            # Leave single-budget misses and an uncontested pipeline alone.
+            if (
+                horizon > self.ceiling
+                and waiting
+                and launches * ready + occupied > self.stages
+            ):
+                break
+            cost = slack * chunk + pressure * launches * fixed
             if cost < best:
                 best, result = cost, chunk
         return result

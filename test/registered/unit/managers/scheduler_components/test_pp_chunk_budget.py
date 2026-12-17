@@ -71,6 +71,30 @@ class TestPPChunkBudget(CustomTestCase):
         self.assertEqual(self.model.choose([], 0, 0, cached, predictor), 1024)
         predictor.predict.assert_not_called()
 
+    def test_stage_load_prices_repeated_launches(self):
+        light = SimpleNamespace(extend_num_tokens=1024)
+        model = self.model
+        single = model.choose([], 0, 1, None, None)
+        busy = model.choose([light] * 8, 0, 1, None, None)
+        self.assertGreater(busy, single)
+        self.assertLess(busy, model.ceiling)
+
+    def test_limit_competing_multi_chunk_continuations(self):
+        model = self.model
+        # A long request can pipeline its own chunks until a competitor arrives.
+        owner = _owner(1024)
+        self.assertEqual(model.choose([], 0, 0, owner, None), 2048)
+        self.assertEqual(model.choose([], 0, 1, owner, None), 8192)
+        # If the original miss fits in one budget, keep the normal cost
+        # decision even with other requests waiting.
+        cached = _owner(24576, cached=24576)
+        self.assertEqual(model.choose([], 0, 1, cached, None), 2048)
+        self.assertEqual(model.choose([], 0, 2, cached, None), 2048)
+        self.assertEqual(
+            model.choose([], 0, 2, cached, None),
+            model.choose([], 0, 3, None, None),
+        )
+
     def test_startup_prediction_and_alignment(self):
         model = PPChunkBudget(4, 4096, 512)
         predictor = Mock()
